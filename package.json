@@ -1,0 +1,38 @@
+{
+  "name": "finemix",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "nuxt build",
+    "dev": "nuxt dev",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "lint": "eslint .",
+    "typecheck": "nuxt typecheck",
+    "test": "vitest run",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "dependencies": {
+    "@iconify-json/lucide": "^1.2.147",
+    "@nuxt/ui": "^4.13.0",
+    "@supabase/supabase-js": "^2.119.2",
+    "dexie": "^4.4.7",
+    "echarts": "^6.1.0",
+    "nuxt": "^4.6.3",
+    "papaparse": "^5.7.1",
+    "tailwindcss": "^4.3.3",
+    "vue-echarts": "^8.3.2"
+  },
+  "devDependencies": {
+    "@nuxt/eslint": "^1.17.0",
+    "@types/papaparse": "^5.5.2",
+    "@vite-pwa/nuxt": "^2.0.3",
+    "eslint": "^10.13.0",
+    "eslint-plugin-better-tailwindcss": "^4.10.0",
+    "fake-indexeddb": "^6.2.8",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.1",
+    "vue-tsc": "^3.3.13"
+  },
+  "packageManager": "pnpm@12.15.0"
+}
