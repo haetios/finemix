@@ -19,7 +19,9 @@ export const SettingKey = {
   /** Noms choisis par marchand (`merchantKey` → nom affiché), partagés entre appareils. */
   MerchantNames: 'merchantNames',
   /** Version de la simplification des libellés appliquée aux opérations de cet appareil. */
-  LabelsVersion: 'labelsVersion'
+  LabelsVersion: 'labelsVersion',
+  /** Version du nettoyage des doublons bancaires appliquée sur cet appareil (`cleanBankDuplicates`). */
+  BankDuplicatesVersion: 'bankDuplicatesVersion'
 } as const
 
 export type SettingKey = typeof SettingKey[keyof typeof SettingKey]

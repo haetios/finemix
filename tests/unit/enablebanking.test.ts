@@ -20,7 +20,7 @@ import {
   syncStartDate
 } from '~/utils/enablebanking/sync'
 import { parseStatement } from '~/utils/importers'
-import { ensureCategories, importStatement } from '~/utils/ledger'
+import { cleanBankDuplicates, ensureCategories, importStatement } from '~/utils/ledger'
 import { createVault, decryptJson, encryptJson, passphraseIssue, unlockVault, VaultError } from '~/utils/vault'
 import { allowedQueryKeys, filterQuery, isBearerJwt, isSameOrigin } from '../../server/utils/ebProxy'
 import { createTestDb, setupDefaultAccounts } from '../helpers'
@@ -211,6 +211,100 @@ describe('dédoublonnage CSV ↔ Enable Banking', () => {
     const statement = (date: string, ref: string) => ({ format: 'enable_banking' as const, transactions: shifted(date, ref), issues: [], unknownTypes: [] })
     expect((await importStatement(db, statement('2026-11-10', 'm1'), { accountId: lclId })).duplicates).toBe(1)
     expect((await importStatement(db, statement('2026-11-12', 'm2'), { accountId: lclId })).added).toBe(1)
+  })
+})
+
+describe('dédoublonnage des versions d\'une même opération bancaire', () => {
+  // LCL renvoie, une fois le mois clos, les opérations déjà synchronisées sous un
+  // libellé court (format du relevé) et sans `entry_reference`.
+  const bank = (transactions: EbTransaction[]) => ({ format: 'enable_banking' as const, transactions: mapTransactions(transactions), issues: [], unknownTypes: [] })
+  const long = (ref: string, amount: string, date: string, label: string) =>
+    ebTx({ entry_reference: ref, transaction_amount: { amount, currency: 'EUR' }, booking_date: date, remittance_information: [label] })
+  const short = (amount: string, date: string, label: string) =>
+    ebTx({ transaction_amount: { amount, currency: 'EUR' }, booking_date: date, remittance_information: [label] })
+  const count = () => db.transactions.where('accountId').equals(lclId).count()
+
+  it('ignore la version courte sans identifiant d\'une opération déjà synchronisée', async () => {
+    await importStatement(db, bank([
+      long('carte', '23.55', '2026-11-27', 'CARTE 0000000 CB STATION TEST 26/11/26 CBLM X'),
+      long('vir', '20.00', '2026-11-26', 'VIREMENT INSTANTANE VIR INST M TEST REMBT'),
+      long('cotis', '2.00', '2026-11-25', 'COTISATION MENSUELLE CARTE COTISATION MENSUELLE')
+    ]), { accountId: lclId })
+    const result = await importStatement(db, bank([
+      short('23.55', '2026-11-27', 'CB STATION TEST 26/11/26'),
+      short('20.00', '2026-11-26', 'VIR INST M TEST'),
+      short('2.00', '2026-11-25', 'COTISATION MENSUELLE CARTE 0000')
+    ]), { accountId: lclId })
+    expect(result).toEqual({ added: 0, duplicates: 3, skipped: 0 })
+    expect(await count()).toBe(3)
+    expect((await db.transactions.toArray()).every(t => t.externalId)).toBe(true)
+    // Les synchronisations suivantes (même version courte) n'ajoutent rien non plus.
+    expect((await importStatement(db, bank([short('23.55', '2026-11-27', 'CB STATION TEST 26/11/26')]), { accountId: lclId })).added).toBe(0)
+  })
+
+  it('garde deux cafés identiques le même jour, sous les deux versions', async () => {
+    const cafe = (ref: string) => long(ref, '1.30', '2026-11-12', 'CARTE 0000000 CB SUMUP CAFE 12/11/26 CBLM X')
+    const shortCafe = () => short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26')
+    expect((await importStatement(db, bank([cafe('c1'), cafe('c2')]), { accountId: lclId })).added).toBe(2)
+    expect((await importStatement(db, bank([shortCafe(), shortCafe()]), { accountId: lclId })).added).toBe(0)
+    expect(await count()).toBe(2)
+  })
+
+  it('ajoute le second café connu seulement en version courte', async () => {
+    await importStatement(db, bank([long('c1', '1.30', '2026-11-12', 'CARTE 0000000 CB SUMUP CAFE 12/11/26 CBLM X')]), { accountId: lclId })
+    const result = await importStatement(db, bank([short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26'), short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26')]), { accountId: lclId })
+    expect(result).toEqual({ added: 1, duplicates: 1, skipped: 0 })
+    expect(await count()).toBe(2)
+    // Synchronisation suivante : toujours deux cafés.
+    expect((await importStatement(db, bank([short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26'), short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26')]), { accountId: lclId })).added).toBe(0)
+    expect(await count()).toBe(2)
+  })
+
+  it('ne rapproche pas deux opérations de même montant sans identifiant, ni à plus d\'un jour', async () => {
+    await importStatement(db, bank([short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26')]), { accountId: lclId })
+    await importStatement(db, bank([short('1.30', '2026-11-12', 'CB SUMUP CAFE BIS 12/11/26')]), { accountId: lclId })
+    await importStatement(db, bank([long('c1', '1.30', '2026-11-15', 'CARTE 0000000 CB SUMUP CAFE 15/11/26 CBLM X')]), { accountId: lclId })
+    expect(await count()).toBe(3)
+  })
+
+  it('retire une version courte arrivée avec la version longue', async () => {
+    const result = await importStatement(db, bank([
+      long('carte', '23.55', '2026-11-27', 'CARTE 0000000 CB STATION TEST 26/11/26 CBLM X'),
+      short('23.55', '2026-11-27', 'CB STATION TEST 26/11/26')
+    ]), { accountId: lclId })
+    expect(result).toEqual({ added: 1, duplicates: 1, skipped: 0 })
+    expect((await db.transactions.toArray()).map(t => t.externalId)).toEqual(['eb:carte'])
+  })
+
+  it('nettoie les doublons déjà enregistrés en gardant catégorie manuelle et nom choisi', async () => {
+    await importStatement(db, bank([
+      long('carte', '23.55', '2026-11-27', 'CARTE 0000000 CB STATION TEST 26/11/26 CBLM X'),
+      long('c1', '1.30', '2026-11-12', 'CARTE 0000000 CB SUMUP CAFE 12/11/26 CBLM X')
+    ]), { accountId: lclId })
+    // Versions courtes enregistrées avant la correction (dont un second café réel).
+    const orphans = mapTransactions([
+      short('23.55', '2026-11-27', 'CB STATION TEST 26/11/26'),
+      short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26'),
+      short('1.30', '2026-11-12', 'CB SUMUP CAFE 12/11/26')
+    ])
+    const category = (await db.categories.toArray()).find(c => !c.system && c.parentId)!
+    await db.transactions.bulkAdd(orphans.map(({ accountRef: _ref, ...fields }, i) => ({
+      id: `orphan-${i}`, accountId: lclId, categoryId: category.id, ...fields,
+      categorySource: i === 0 ? 'manual' as const : 'default' as const,
+      ...(i === 0 ? { displayName: 'Station', note: 'Plein' } : {})
+    })))
+    expect(await count()).toBe(5)
+
+    // Une version courte en trop par version longue : le second café réel reste.
+    expect(await cleanBankDuplicates(db)).toBe(2)
+    expect(await count()).toBe(3)
+    const kept = (await db.transactions.toArray()).find(t => t.externalId === 'eb:carte')!
+    expect(kept).toMatchObject({ categoryId: category.id, categorySource: 'manual', displayName: 'Station', note: 'Plein' })
+
+    // Une seule fois : ensuite, l'import écarte lui-même les versions courtes.
+    await db.transactions.add({ ...kept, id: 'orphan-again', externalId: undefined, hash: 'eb|autre|1' })
+    expect(await cleanBankDuplicates(db)).toBe(0)
+    expect(await count()).toBe(4)
   })
 })
 

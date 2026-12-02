@@ -193,12 +193,88 @@ export function sourceOf(hash: string): string {
 export const CROSS_SOURCE_GAP_DAYS = 1
 
 /**
+ * Deux opérations pouvant être deux versions d'une même opération : sources
+ * différentes (CSV ↔ Enable Banking), ou même source mais un seul des deux
+ * porte un identifiant bancaire. LCL renvoie ainsi, une fois le mois clos, les
+ * opérations déjà synchronisées sous un libellé court, sans `entry_reference`.
+ * Deux vrais achats identiques (deux cafés) ont tous deux un identifiant, ou aucun.
+ */
+export function differentVersions(a: Pick<Transaction, 'hash' | 'externalId'>, b: Pick<Transaction, 'hash' | 'externalId'>): boolean {
+  return sourceOf(a.hash) !== sourceOf(b.hash) || Boolean(a.externalId) !== Boolean(b.externalId)
+}
+
+/**
+ * Doublons déjà enregistrés d'un même compte : une version sans identifiant
+ * bancaire rapprochée d'une version avec identifiant de la même source (même
+ * montant, date de débit à ±1 jour, dates identiques d'abord). Chaque version
+ * gardée ne sert qu'une fois : le nombre d'opérations ne descend jamais sous
+ * le nombre réel d'opérations.
+ */
+export function findBankDuplicates(rows: Transaction[]): { drop: Transaction, keep: Transaction }[] {
+  const booked = rows.filter(r => !r.pending && !isManualEntry(r))
+  const keepers = booked.filter(r => r.externalId)
+  const orphans = booked.filter(r => !r.externalId)
+    .sort((a, b) => a.bookingDate.localeCompare(b.bookingDate) || a.hash.localeCompare(b.hash) || a.id.localeCompare(b.id))
+  const used = new Set<string>()
+  const pairs: { drop: Transaction, keep: Transaction }[] = []
+  for (const maxGap of [0, CROSS_SOURCE_GAP_DAYS]) {
+    for (const orphan of orphans) {
+      if (used.has(orphan.id)) continue
+      const keep = keepers.find(k => !used.has(k.id)
+        && k.accountId === orphan.accountId
+        && k.amount === orphan.amount
+        && sourceOf(k.hash) === sourceOf(orphan.hash)
+        && daysBetween(k.bookingDate, orphan.bookingDate) <= maxGap)
+      if (!keep) continue
+      used.add(orphan.id)
+      used.add(keep.id)
+      pairs.push({ drop: orphan, keep })
+    }
+  }
+  return pairs
+}
+
+/** Version du nettoyage des doublons bancaires : à incrémenter pour le relancer une fois. */
+export const BANK_DUPLICATES_VERSION = 1
+
+/**
+ * Supprime une fois les doublons enregistrés avant la règle `differentVersions`
+ * (cf. `findBankDuplicates`). Une fois par version seulement : ensuite, l'import
+ * écarte la version sans identifiant sans l'enregistrer, et un second achat
+ * identique connu seulement sous cette forme ressemblerait à un doublon.
+ * La version gardée reprend la catégorie manuelle, le nom choisi et la note de
+ * la version supprimée quand elle n'en a pas. Renvoie le nombre de suppressions.
+ */
+export async function cleanBankDuplicates(db: FinemixDB): Promise<number> {
+  return db.transaction('rw', [db.transactions, db.accounts, db.categories, db.rules, db.settings], async () => {
+    if ((await getSetting<number>(db, SettingKey.BankDuplicatesVersion) ?? 0) >= BANK_DUPLICATES_VERSION) return 0
+    const pairs = findBankDuplicates(await db.transactions.toArray())
+    const updated: Transaction[] = []
+    for (const { drop, keep } of pairs) {
+      const next = { ...keep }
+      if (drop.categorySource === 'manual' && keep.categorySource !== 'manual') {
+        Object.assign(next, { categoryId: drop.categoryId, categorySource: 'manual', ruleId: undefined, transferPairId: undefined })
+      }
+      if (drop.displayName && !keep.displayName) next.displayName = drop.displayName
+      if (drop.note && !keep.note) next.note = drop.note
+      if (next.categorySource !== keep.categorySource || next.displayName !== keep.displayName || next.note !== keep.note) updated.push(next)
+    }
+    if (updated.length > 0) await db.transactions.bulkPut(updated)
+    if (pairs.length > 0) await db.transactions.bulkDelete(pairs.map(p => p.drop.id))
+    await setSetting(db, SettingKey.BankDuplicatesVersion, BANK_DUPLICATES_VERSION)
+    if (pairs.length > 0) await recategorize(db)
+    return pairs.length
+  })
+}
+
+/**
  * Plan d'import : opérations nouvelles et doublons, sans rien écrire.
  *
  * Deux niveaux de dédoublonnage :
  * 1. **exact** : même empreinte ou même identifiant externe (réimport d'un même fichier) ;
- * 2. **entre sources** (CSV ↔ Enable Banking) : les libellés et identifiants
- *    diffèrent, donc une opération est reconnue à son montant et à sa date de
+ * 2. **entre versions** (CSV ↔ Enable Banking, ou version avec et sans
+ *    identifiant bancaire, cf. `differentVersions`) : les libellés diffèrent,
+ *    donc une opération est reconnue à son montant et à sa date de
  *    comptabilisation (±1 jour), chaque opération existante ne servant qu'une
  *    fois et les dates identiques étant rapprochées en premier.
  */
@@ -243,20 +319,27 @@ export async function planImport(db: FinemixDB, statement: ParsedStatement, targ
     candidates.push({ accountId, parsed })
   }
 
-  // 2. Rapprochement entre sources : dates identiques d'abord, puis ±1 jour.
+  // 2. Rapprochement entre versions : dates identiques d'abord, puis ±1 jour.
+  // Les opérations existantes, et celles du lot qui portent un identifiant
+  // (deux versions d'une même opération peuvent arriver ensemble).
+  type Twin = Pick<Transaction, 'hash' | 'externalId' | 'amount' | 'bookingDate'> & { key: string }
+  const pools = new Map<string, Twin[]>([...existing].map(([accountId, rows]) => [accountId, rows.map(r => ({ ...r, key: r.id }))]))
+  candidates.forEach(({ accountId, parsed }, index) => {
+    if (parsed.externalId) pools.get(accountId)!.push({ ...parsed, key: `new:${index}` })
+  })
   const consumed = new Set<string>()
   const matched = new Set<number>()
   for (const maxGap of [0, CROSS_SOURCE_GAP_DAYS]) {
     candidates.forEach(({ accountId, parsed }, index) => {
       if (matched.has(index)) return
-      const source = sourceOf(parsed.hash)
-      const twin = existing.get(accountId)!.find(row =>
-        !consumed.has(row.id)
+      const twin = pools.get(accountId)!.find(row =>
+        row.key !== `new:${index}`
+        && !consumed.has(row.key)
         && row.amount === parsed.amount
-        && sourceOf(row.hash) !== source
+        && differentVersions(row, parsed)
         && daysBetween(row.bookingDate, parsed.bookingDate) <= maxGap)
       if (twin) {
-        consumed.add(twin.id)
+        consumed.add(twin.key)
         matched.add(index)
       }
     })

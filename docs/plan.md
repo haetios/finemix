@@ -372,6 +372,7 @@ Deux points de calcul :
 - **Opérations importées** : seules les opérations `BOOK` (comptabilisées) sont importées.
 - **Montant et libellé** : le montant est signé selon `credit_debit_indicator`. Le libellé vient de `remittance_information`, sinon du nom de la contrepartie.
 - **Dédoublonnage avec les CSV** : même montant et même date de comptabilisation, à ±1 jour au plus, les dates identiques étant rapprochées en premier. La tolérance est volontairement courte, pour ne pas confondre deux petits achats récurrents.
+- **Versions d'une même opération** : une fois le mois clos, LCL renvoie les opérations déjà synchronisées sous le libellé court du relevé et sans `entry_reference`. La même règle (montant, date de débit ±1 jour) rapproche donc aussi deux opérations de même source quand une seule porte un identifiant (`differentVersions`), y compris dans un même lot ; deux achats identiques ont tous deux un identifiant, ou aucun. Les doublons enregistrés avant cette règle sont retirés une fois par `cleanBankDuplicates` (catégorie manuelle, nom choisi et note reportés sur la version gardée).
 - **Livret A** : un compte relié à la banque passe du solde « calculé depuis les virements » au solde lu à la banque.
 - **Proxy** : liste blanche des appels AIS, même origine uniquement, JWT obligatoire. Il transmet `Psu-Ip-Address` et `Psu-User-Agent` (utilisateur présent) et renvoie une erreur 502 propre si Enable Banking est injoignable.
 
