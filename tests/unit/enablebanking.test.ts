@@ -2,6 +2,7 @@ import { generateKeyPairSync, createVerify } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { accountBalance } from '~/utils/balances'
+import { budgetCarryOver, computeBudget } from '~/utils/budget'
 import type { FinemixDB } from '~/utils/db'
 import { EnableBankingClient, EnableBankingError, type EbTransaction } from '~/utils/enablebanking/client'
 import { importPrivateKey, signJwt } from '~/utils/enablebanking/jwt'
@@ -163,8 +164,23 @@ describe('conversion des opérations', () => {
     expect(pickBalance([
       { balance_type: 'ITAV', balance_amount: { amount: '10.00', currency: 'EUR' } },
       { balance_type: 'CLBD', balance_amount: { amount: '-4.80', currency: 'EUR' }, reference_date: '2026-11-22' }
-    ], '2026-11-23')).toEqual({ amount: -480, date: '2026-11-22' })
+    ], '2026-11-23')).toEqual({ amount: -480, date: '2026-11-22', includesPending: false })
     expect(pickBalance([], '2026-11-23')).toBeUndefined()
+    // Repli sur un solde disponible faute de mieux.
+    expect(pickBalance([{ balance_type: 'ITAV', balance_amount: { amount: '10.00', currency: 'EUR' } }], '2026-11-23'))
+      .toEqual({ amount: 1000, date: '2026-11-23', includesPending: false })
+  })
+
+  it('choisit le solde le plus récent (LCL : CLBD figé, XPCD du jour)', () => {
+    const lcl = [
+      { name: 'Solde comptable espèce au 01/12/2026', balance_type: 'CLBD', balance_amount: { amount: '1111.53', currency: 'EUR' }, reference_date: '2026-12-01' },
+      { name: 'Solde comptable provisoire au 03/12/2026', balance_type: 'XPCD', balance_amount: { amount: '1230.1', currency: 'EUR' }, reference_date: '2026-12-03' }
+    ]
+    expect(pickBalance(lcl, '2026-12-03')).toEqual({ amount: 123010, date: '2026-12-03', includesPending: true })
+    // À date égale, le solde provisoire passe devant le CLBD (pris en début de journée).
+    expect(pickBalance([lcl[0]!, { ...lcl[1]!, reference_date: '2026-12-01' }], '2026-12-01')).toMatchObject({ amount: 123010, includesPending: true })
+    // CLBD plus récent que le XPCD : CLBD.
+    expect(pickBalance([{ ...lcl[0]!, reference_date: '2026-12-04' }, lcl[1]!], '2026-12-04')).toEqual({ amount: 111153, date: '2026-12-04', includesPending: false })
   })
 })
 
@@ -382,6 +398,40 @@ describe('connexion et synchronisation', () => {
 
     // Seconde synchronisation : aucune opération en double.
     expect((await syncConnection(db, client, connection.id, new Date('2026-11-24T10:00:00Z'))).added).toBe(0)
+  })
+
+  it('reconstitue le report du mois à partir du solde provisoire, hors opérations en attente', async () => {
+    // Réponse réelle de LCL (montants conservés) : CLBD figé au 01/12, XPCD du jour opérations en attente comprises.
+    const tx = (ref: string, amount: string, date: string, label: string, extra: Partial<EbTransaction> = {}) =>
+      ebTx({ entry_reference: ref, transaction_amount: { amount: amount.replace('-', ''), currency: 'EUR' }, credit_debit_indicator: amount.startsWith('-') ? 'DBIT' : 'CRDT', booking_date: date, remittance_information: [label], ...extra })
+    const api = bankApi({
+      'GET /api/eb/accounts/uid-cc/transactions': () => ({ json: { transactions: [
+        tx('sal', '1144.21', '2026-12-01', 'VIREMENT EMPLOYEUR'),
+        tx('aide', '240.00', '2026-12-01', 'VIR INST AIDE'),
+        tx('remb', '24.84', '2026-12-01', 'VIR INST REMB'),
+        tx('fuel', '-69.93', '2026-12-02', 'CB STATION 02/12/26'),
+        tx('food', '-49.76', '2026-12-02', 'CB MARCHE 02/12/26'),
+        tx('wait', '-26.58', '2026-12-03', 'CB BOULANGERIE 03/12/26', { status: 'PDNG', entry_reference: null })
+      ] } }),
+      'GET /api/eb/accounts/uid-cc/balances': () => ({ json: { balances: [
+        { name: 'Solde comptable espèce au 01/12/2026', balance_type: 'CLBD', balance_amount: { amount: '1111.53', currency: 'EUR' }, reference_date: '2026-12-01' },
+        { name: 'Solde comptable provisoire au 03/12/2026', balance_type: 'XPCD', balance_amount: { amount: '1230.1', currency: 'EUR' }, reference_date: '2026-12-03' }
+      ] } })
+    })
+    const client = await createClient(credentials, api.fetch)
+    const now = new Date('2026-12-03T10:00:00Z')
+    const url = await beginConnection(db, client, { aspsp: { name: 'LCL', country: 'FR' }, redirectUrl: 'https://x/bank/callback' }, now)
+    const connection = await completeConnection(db, client, { code: 'c', state: new URL(url).searchParams.get('state')! }, now)
+    await linkAccounts(db, connection.id, { 'uid-cc': lclId })
+    await syncConnection(db, client, connection.id, now)
+
+    // Solde comptabilisé : 1 230,10 + 26,58 en attente.
+    expect(await db.accounts.get(lclId)).toMatchObject({ balance: 125668, balanceAt: '2026-12-03' })
+    const data = { transactions: await db.transactions.toArray(), accounts: await db.accounts.toArray(), categories: await db.categories.toArray() }
+    const carryOver = budgetCarryOver(data, '2026-12-01')
+    expect(carryOver).toBe(-3268)
+    // Reste sur le compte = solde affiché par la banque.
+    expect(computeBudget({ ...data, start: '2026-12-01', end: '2026-12-31', carryOver }).remaining).toBe(123010)
   })
 
   it('redemande l\'historique initial pour un compte relié après une première synchronisation', async () => {

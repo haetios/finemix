@@ -273,14 +273,18 @@ export async function syncConnection(db: FinemixDB, client: EnableBankingClient,
       const transactions = mapTransactions(raw)
       const imported = await importStatement(db, { format: 'enable_banking', transactions, issues: [], unknownTypes: [] }, { accountId: account.id })
       // Opérations en attente : remplacées à chaque passage (après l'import des comptabilisées).
-      await replacePendingTransactions(db, account.id, mapTransactions(raw, 'PDNG'))
+      const pending = mapTransactions(raw, 'PDNG')
+      await replacePendingTransactions(db, account.id, pending)
       result.added += imported.added
       result.duplicates += imported.duplicates
 
       if (account.balanceMode === 'statement') {
         const balance = pickBalance(await client.getBalances(link.uid), today)
         if (balance && (!account.balanceAt || account.balanceAt <= balance.date)) {
-          await db.accounts.update(account.id, { balance: balance.amount, balanceAt: balance.date })
+          // Solde provisoire (`XPCD`) : on retire les opérations en attente (débits et
+          // crédits) pour garder un solde comptabilisé, comme le reste des calculs.
+          const amount = balance.includesPending ? balance.amount - pending.reduce((sum, tx) => sum + tx.amount, 0) : balance.amount
+          await db.accounts.update(account.id, { balance: amount, balanceAt: balance.date })
         }
       }
       link.syncedAt = now.toISOString()

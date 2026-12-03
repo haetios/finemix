@@ -72,21 +72,40 @@ export function mapTransactions(transactions: EbTransaction[], status: 'BOOK' | 
   return result
 }
 
-/** Ordre de préférence des soldes (ISO 20022) : comptabilisé de clôture d'abord. */
-const BALANCE_PREFERENCE = ['CLBD', 'ITBD', 'XPCD', 'CLAV', 'ITAV', 'OPBD', 'PRCD']
+/**
+ * Soldes retenus en priorité : comptabilisés (`ITBD`, `CLBD`) ou comptables
+ * provisoires (`XPCD`, opérations en attente comprises). Le plus récent l'emporte :
+ * LCL renvoie un `CLBD` figé (« au 01/12 », pris en début de journée) à côté d'un
+ * `XPCD` du jour. À date égale, `XPCD` passe devant : le `CLBD` du jour peut ne
+ * pas contenir les opérations comptabilisées plus tard dans la journée.
+ */
+const PRIMARY_BALANCES = ['XPCD', 'ITBD', 'CLBD']
+/** Repli (ISO 20022) : soldes disponibles (découvert autorisé possible), d'ouverture, précédent. */
+const FALLBACK_BALANCES = ['CLAV', 'ITAV', 'OPBD', 'PRCD']
+/** Soldes qui comprennent les opérations en attente. */
+const PENDING_INCLUDED = new Set(['XPCD'])
+
+export interface PickedBalance {
+  amount: Cents
+  date: string
+  /** Opérations en attente comprises : à retirer pour obtenir un solde comptabilisé. */
+  includesPending: boolean
+}
 
 /** Solde le plus pertinent, en centimes, avec sa date. */
-export function pickBalance(balances: EbBalance[], today: string): { amount: Cents, date: string } | undefined {
-  const ranked = [...balances].sort((a, b) => {
-    const ia = BALANCE_PREFERENCE.indexOf(a.balance_type)
-    const ib = BALANCE_PREFERENCE.indexOf(b.balance_type)
-    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib)
-  })
-  for (const balance of ranked) {
+export function pickBalance(balances: EbBalance[], today: string): PickedBalance | undefined {
+  const parsed = balances.flatMap((balance) => {
     const raw = balance.balance_amount?.amount?.trim() ?? ''
-    const negative = raw.startsWith('-')
     const value = parseAmount(raw.replace(/^[+-]/, ''), '.')
-    if (value !== undefined) return { amount: negative ? -value : value, date: balance.reference_date ?? today }
+    if (value === undefined) return []
+    return [{ type: balance.balance_type, amount: raw.startsWith('-') ? -value : value, date: balance.reference_date ?? today }]
+  })
+  const rank = (list: string[], type: string) => {
+    const index = list.indexOf(type)
+    return index === -1 ? 99 : index
   }
-  return undefined
+  const primary = parsed.filter(b => PRIMARY_BALANCES.includes(b.type))
+    .sort((a, b) => b.date.localeCompare(a.date) || rank(PRIMARY_BALANCES, a.type) - rank(PRIMARY_BALANCES, b.type))
+  const best = primary[0] ?? [...parsed].sort((a, b) => rank(FALLBACK_BALANCES, a.type) - rank(FALLBACK_BALANCES, b.type))[0]
+  return best ? { amount: best.amount, date: best.date, includesPending: PENDING_INCLUDED.has(best.type) } : undefined
 }
